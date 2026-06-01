@@ -1,7 +1,8 @@
 import datetime
 
 import polars as pl
-from sklearn.linear_model import LinearRegression
+
+feature_cols = ["price_lag1d", "price_lag2d", "price_lag1w"]
 
 df = (
     pl.read_csv("data/epex.csv")
@@ -23,50 +24,72 @@ df = (
     .sort("datetime")
 )
 
+
+FORECAST_SCHEMA = {
+    "datetime": pl.Datetime,
+    "feature": pl.String,
+    "price": pl.Float64,
+    "forecast": pl.Float64,
+}
+
+
+def rolling_forecast(df: pl.DataFrame) -> pl.DataFrame:
+    Y = df.select(target_col).to_numpy().ravel()
+    X = df.select(feature_cols).to_numpy()
+    dts = df.select("datetime").to_numpy().ravel()
+
+    Y_TRAIN = Y[:-24]
+    Y_TEST = Y[-24:]
+    dts_out = dts[-24:]
+
+    # Forward-looking windows shrink at the end of the data, leaving too few
+    # (or zero) training rows. Skip any window that lacks a full `window` days
+    # of history by returning an empty frame, which map_groups concatenates away.
+    if Y_TRAIN.shape[0] < window * 24:
+        return pl.DataFrame(schema=FORECAST_SCHEMA)
+
+    out = []
+    for feat in feature_cols:
+        xi = df.select(feat).to_numpy()  # univariate -> (n, 1)
+        model = LinearRegression().fit(xi[:-24], Y_TRAIN)
+        yhat = model.predict(xi[-24:])
+        out.append(
+            pl.DataFrame(
+                {
+                    "datetime": dts_out,
+                    "feature": feat,
+                    "price": Y_TEST,
+                    "forecast": yhat,
+                },
+                schema=FORECAST_SCHEMA,
+            )
+        )
+    return pl.concat(out)
+
+
 # --- pipeline config ---
 # NB: load_real is the *realized* load, which is unknown at day-ahead forecast
 # time, so it is excluded to avoid leakage. load_da (the day-ahead forecast) is
 # known and kept.
-feature_cols = ["load_da", "price_lag1d", "price_lag2d", "price_lag1w"]
+
 target_col = "price"
-window = 56  # days of history used to fit each per-hour model
+window = 56  # days of history used to fit each model (+1 day held out as test)
 startdate = datetime.date(2024, 5, 13)
 ndays = 7
 
-
-def rolling_forecast(df, feature_cols, target_col, window, startdate, ndays):
-    """Day-ahead forecast: one LinearRegression per hour, refit each day on the
-    previous `window` days of the same hour (the ::24 stride)."""
-    X = df.select(feature_cols).to_numpy()
-    Y = df.select(target_col).to_numpy().ravel()
-    dt = df.get_column("datetime").to_numpy()
-
-    start_idx = (
-        df.with_row_index()
-        .filter(
-            pl.col("datetime")
-            == datetime.datetime.combine(startdate, datetime.time(0))
-        )
-        .get_column("index")[0]
+results = (
+    df.group_by_dynamic(
+        index_column="datetime",
+        every="1d",  # step: start a new window every 1 day
+        period=f"{window + 1}d",  # window length: `window` train days + 1 test day
+        label="right",
     )
+    .map_groups(rolling_forecast, schema=FORECAST_SCHEMA)
+    .filter(pl.col("datetime").dt.date() >= startdate)
+    .head(24 * ndays * len(feature_cols))  # head() is per-feature -> scale by count
+    # `price` (the actual) is identical across features, so keep it in the index;
+    # each feature's forecast spreads into its own column.
+    .pivot(on="feature", index=["datetime", "price"], values="forecast")
+)
 
-    records = []
-    for step in range(ndays * 24):
-        i = start_idx + step
-        X_window = X[i - window * 24 : i : 24, :]  # same hour, prior `window` days
-        Y_window = Y[i - window * 24 : i : 24]
-
-        arx = LinearRegression().fit(X_window, Y_window)
-        yhat = arx.predict(X[i, :].reshape(1, -1))[0]
-        records.append((dt[i], float(Y[i]), float(yhat)))
-
-    return pl.DataFrame(
-        records, schema=["datetime", "price", "forecast"], orient="row"
-    )
-
-
-forecast = rolling_forecast(df, feature_cols, target_col, window, startdate, ndays)
-mae = forecast.select((pl.col("price") - pl.col("forecast")).abs().mean()).item()
-
-print(forecast.head(8))
-print(f"\nMAE over {ndays} days: {mae:.2f}")
+print(results)
