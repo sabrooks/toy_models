@@ -1,0 +1,8 @@
+joblib==1.5.3
+numpy==2.4.6
+polars==1.41.2
+polars-runtime-32==1.41.2
+scikit-learn==1.8.0
+scipy==1.17.1
+threadpoolctl==3.6.0
+whenever==0.10.0
