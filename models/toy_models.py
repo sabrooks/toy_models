@@ -1,24 +1,25 @@
 from sklearn.linear_model import LinearRegression
-from sklearn.pipeline import Pipeline, FeatureUnion
-from sklearn.preprocessing import StandardScaler, PolynomialFeatures
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import VotingRegressor
+from sklearn.neural_network import MLPRegressor
+from models.holt_winters import HoltWintersRegressor
 
-# A FeatureUnion runs several TRANSFORMERS in parallel. Each branch sees the
-# same input X and emits some columns; FeatureUnion concatenates them side by
-# side into one wider matrix. (Members must have .transform() — estimators like
-# LinearRegression/MLPRegressor do NOT belong here; combining model *predictions*
-# is stacking, not a FeatureUnion.)
-features = FeatureUnion(
+NN_Regressor = Pipeline(
     [
-        ("scaled", StandardScaler()),  # 3 lag cols -> 3 scaled cols
-        # degree-2 interactions of the lags -> 9 cols (no bias term)
-        ("interactions", PolynomialFeatures(degree=2, include_bias=False)),
+        ("scaled", StandardScaler()),
+        ("nn", MLPRegressor()),
     ]
 )
 
-# The union's 12 combined columns feed ONE downstream model.
-ToyPipeline = Pipeline(
+# VotingRegressor averages the base models' predictions — no meta-model is
+# learned ("combine them all without a model"). Use .transform(X) to get each
+# base model's prediction as its own column for further analysis, and
+# .predict(X) for the averaged result.
+ToyModels = VotingRegressor(
     [
-        ("features", features),  # parallel transforms, concatenated
-        ("reg", LinearRegression()),
-    ]
+        ("nn", NN_Regressor),
+        ("linear", LinearRegression()),
+        ("hw", HoltWintersRegressor()),
+    ],
 )

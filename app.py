@@ -1,4 +1,5 @@
 import datetime
+from models.toy_models import ToyModels
 
 import polars as pl
 
@@ -27,9 +28,10 @@ df = (
 
 FORECAST_SCHEMA = {
     "datetime": pl.Datetime,
-    "feature": pl.String,
     "price": pl.Float64,
-    "forecast": pl.Float64,
+    "linear_regression": pl.Float64,
+    "nn_regression": pl.Float64,
+    "holt_winters": pl.Float64,
 }
 
 
@@ -39,7 +41,9 @@ def rolling_forecast(df: pl.DataFrame) -> pl.DataFrame:
     dts = df.select("datetime").to_numpy().ravel()
 
     Y_TRAIN = Y[:-24]
+    X_TRAIN = X[:-24]
     Y_TEST = Y[-24:]
+    X_TEST = X[-24:]
     dts_out = dts[-24:]
 
     # Forward-looking windows shrink at the end of the data, leaving too few
@@ -48,23 +52,18 @@ def rolling_forecast(df: pl.DataFrame) -> pl.DataFrame:
     if Y_TRAIN.shape[0] < window * 24:
         return pl.DataFrame(schema=FORECAST_SCHEMA)
 
-    out = []
-    for feat in feature_cols:
-        xi = df.select(feat).to_numpy()  # univariate -> (n, 1)
-        model = LinearRegression().fit(xi[:-24], Y_TRAIN)
-        yhat = model.predict(xi[-24:])
-        out.append(
-            pl.DataFrame(
-                {
-                    "datetime": dts_out,
-                    "feature": feat,
-                    "price": Y_TEST,
-                    "forecast": yhat,
-                },
-                schema=FORECAST_SCHEMA,
-            )
-        )
-    return pl.concat(out)
+    model = ToyModels.fit(X_TRAIN, Y_TRAIN)
+    yhat = model.transform(X_TEST)
+    return pl.DataFrame(
+        {
+            "datetime": dts_out,
+            "linear_regression": yhat[:, 1],
+            "nn_regression": yhat[:, 0],
+            "holt_winters": yhat[:, 2],
+            "price": Y_TEST,
+        },
+        schema=FORECAST_SCHEMA,
+    )
 
 
 # --- pipeline config ---
@@ -86,10 +85,7 @@ results = (
     )
     .map_groups(rolling_forecast, schema=FORECAST_SCHEMA)
     .filter(pl.col("datetime").dt.date() >= startdate)
-    .head(24 * ndays * len(feature_cols))  # head() is per-feature -> scale by count
-    # `price` (the actual) is identical across features, so keep it in the index;
-    # each feature's forecast spreads into its own column.
-    .pivot(on="feature", index=["datetime", "price"], values="forecast")
+    .head(24 * ndays * len(feature_cols))
 )
 
 print(results)
